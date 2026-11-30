@@ -2,6 +2,7 @@
 import os
 import json
 import uuid
+import threading
 
 from datetime import datetime
 
@@ -9,6 +10,13 @@ from datetime import datetime
 DATA_DIR = "data"
 DATA_FILE = os.path.join(DATA_DIR, "reply_queue.json")
 
+# جلوگیری از تداخل هنگام ذخیره هم‌زمان صف
+QUEUE_LOCK = threading.RLock()
+
+
+# -----------------------------------------
+# LOAD REPLIES
+# -----------------------------------------
 
 def load_replies():
 
@@ -34,6 +42,10 @@ def load_replies():
         return []
 
 
+# -----------------------------------------
+# SAVE REPLIES
+# -----------------------------------------
+
 def save_replies(replies):
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -52,67 +64,138 @@ def save_replies(replies):
     os.replace(temp_file, DATA_FILE)
 
 
+# -----------------------------------------
+# ADD SUGGESTION
+# -----------------------------------------
+
 def add_suggestion(
     incoming_message,
     reply,
     message_id=None,
     requires_human=True,
-    chat_id=None
+    chat_id=None,
+    message_ids=None
 ):
 
     if not reply or not reply.strip():
         print("[-] Empty reply!")
         return None
 
-    replies = load_replies()
+    if message_ids is None:
+        message_ids = []
 
-    # بررسی پیام تکراری با درنظرگرفتن مخاطب
+    normalized_message_ids = []
+
+    for current_id in message_ids:
+
+        if current_id is not None:
+
+            if str(current_id) not in [
+                str(existing_id)
+                for existing_id in normalized_message_ids
+            ]:
+
+                normalized_message_ids.append(current_id)
+
     if message_id is not None:
 
-        for item in replies:
+        if str(message_id) not in [
+            str(existing_id)
+            for existing_id in normalized_message_ids
+        ]:
 
-            same_message = (
-                str(item.get("message_id")) == str(message_id)
-            )
+            normalized_message_ids.append(message_id)
 
-            same_chat = (
-                str(item.get("chat_id")) == str(chat_id)
-            )
+    with QUEUE_LOCK:
 
-            if same_message and same_chat:
-                print("[-] This Telegram message was already processed.")
-                return None
+        replies = load_replies()
 
-    suggestion = {
+        # بررسی پیام‌های تکراری
+        if normalized_message_ids:
 
-        "id": str(uuid.uuid4())[:8],
+            for item in replies:
 
-        "chat_id": chat_id,
-        "message_id": message_id,
+                same_chat = (
+                    str(item.get("chat_id")) == str(chat_id)
+                )
 
-        "incoming_message": incoming_message,
-        "suggested_reply": reply,
+                if not same_chat:
+                    continue
 
-        "requires_human": requires_human,
+                existing_ids = item.get(
+                    "message_ids",
+                    []
+                )
 
-        "status": (
-            "needs_review"
-            if requires_human
-            else "pending"
-        ),
+                if not isinstance(existing_ids, list):
+                    existing_ids = []
 
-        "created_at": datetime.now().isoformat()
-    }
+                old_message_id = item.get("message_id")
 
-    replies.append(suggestion)
+                if old_message_id is not None:
+                    existing_ids = existing_ids + [old_message_id]
 
-    save_replies(replies)
+                existing_ids = {
+                    str(current_id)
+                    for current_id in existing_ids
+                }
+
+                new_ids = {
+                    str(current_id)
+                    for current_id in normalized_message_ids
+                }
+
+                if existing_ids.intersection(new_ids):
+
+                    print(
+                        "[-] One or more Telegram messages were already processed."
+                    )
+
+                    return None
+
+        suggestion = {
+
+            "id": str(uuid.uuid4())[:8],
+
+            "chat_id": chat_id,
+
+            # حفظ سازگاری با نسخه قبلی
+            "message_id": message_id,
+
+            # شناسه تمام پیام‌های تجمیع‌شده
+            "message_ids": normalized_message_ids,
+
+            "incoming_message": incoming_message,
+            "suggested_reply": reply,
+
+            "requires_human": requires_human,
+
+            "status": (
+                "needs_review"
+                if requires_human
+                else "pending"
+            ),
+
+            "created_at": datetime.now().isoformat()
+        }
+
+        replies.append(suggestion)
+
+        save_replies(replies)
 
     print("[+] Reply suggestion saved!")
     print(f"[+] Suggestion ID: {suggestion['id']}")
 
+    print(
+        f"[+] Saved message IDs: {len(normalized_message_ids)}"
+    )
+
     return suggestion
 
+
+# -----------------------------------------
+# UPDATE STATUS
+# -----------------------------------------
 
 def update_status(reply_id, new_status):
 
@@ -128,27 +211,40 @@ def update_status(reply_id, new_status):
         print("[-] Invalid status!")
         return False
 
-    replies = load_replies()
+    with QUEUE_LOCK:
 
-    for item in replies:
+        replies = load_replies()
 
-        if item.get("id") == reply_id:
+        for item in replies:
 
-            item["status"] = new_status
-            item["updated_at"] = datetime.now().isoformat()
+            if item.get("id") == reply_id:
 
-            save_replies(replies)
+                item["status"] = new_status
 
-            print(f"[+] Status updated: {new_status}")
-            return True
+                item["updated_at"] = (
+                    datetime.now().isoformat()
+                )
+
+                save_replies(replies)
+
+                print(
+                    f"[+] Status updated: {new_status}"
+                )
+
+                return True
 
     print("[-] Reply not found!")
     return False
 
 
+# -----------------------------------------
+# SHOW PENDING
+# -----------------------------------------
+
 def show_pending():
 
-    replies = load_replies()
+    with QUEUE_LOCK:
+        replies = load_replies()
 
     pending = [
         item

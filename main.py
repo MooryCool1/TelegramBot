@@ -39,17 +39,31 @@ from user_profiles import (
 
 MAX_HISTORY = 10
 
-# جلوگیری از پردازش هم‌زمان یک پیام در چند چت
-processing_lock = asyncio.Lock()
+# زمان انتظار بعد از آخرین پیام مخاطب
+MESSAGE_BATCH_DELAY = 1.2
+
+# صف و worker مستقل برای هر مخاطب
+pending_messages = {}
+chat_workers = {}
+last_message_times = {}
 
 
 # -----------------------------------------
 # GET CHAT HISTORY
 # -----------------------------------------
 
-async def get_chat_history(client, event):
+async def get_chat_history(
+    client,
+    event,
+    excluded_message_ids=None
+):
 
     history = []
+
+    if excluded_message_ids is None:
+        excluded_message_ids = set()
+    else:
+        excluded_message_ids = set(excluded_message_ids)
 
     try:
 
@@ -57,20 +71,22 @@ async def get_chat_history(client, event):
 
         messages = await client.get_messages(
             event.chat_id,
-            limit=MAX_HISTORY + 1
+            limit=MAX_HISTORY + len(excluded_message_ids)
         )
 
         messages = [
             message
             for message in messages
             if (
-                message.id != event.id
+                message.id not in excluded_message_ids
                 and message.message
                 and message.message.strip()
             )
         ]
 
         messages.reverse()
+
+        messages = messages[-MAX_HISTORY:]
 
         for message in messages:
 
@@ -98,84 +114,109 @@ async def get_chat_history(client, event):
 
 
 # -----------------------------------------
-# PROCESS MESSAGE
+# PROCESS MESSAGE BATCH
 # -----------------------------------------
 
-async def process_message(client, event):
+async def process_message_batch(client, events_batch):
 
-    async with processing_lock:
+    if not events_batch:
+        return
+
+    chat_id = events_batch[0].chat_id
+
+    valid_events = []
+
+    for event in events_batch:
 
         if not event.is_private:
-            return
+            continue
 
         message = (event.raw_text or "").strip()
 
-        if not message:
-            print("[-] Empty or non-text message. Ignored.")
-            return
+        if message:
+            valid_events.append(event)
 
-        chat_id = event.chat_id
+    if not valid_events:
+        print("[-] Empty batch. Ignored.")
+        return
 
-        print("\n-----------------------------")
-        print(f"[+] New message from chat: {chat_id}")
-        print("[+] Incoming message:")
-        print(message)
+    messages_text = [
+        event.raw_text.strip()
+        for event in valid_events
+    ]
 
-        # ---------------------------------
-        # INITIALIZE MEMORY FILE
-        # ---------------------------------
+    combined_message = "\n".join(messages_text)
 
-        try:
+    message_ids = [
+        event.id
+        for event in valid_events
+    ]
 
-            memory_file = get_memory_file(chat_id)
+    last_event = valid_events[-1]
 
-            if not memory_file.exists():
+    print("\n================================")
+    print(f"[+] Processing chat: {chat_id}")
+    print(f"[+] Batch size: {len(valid_events)}")
+    print("[+] Combined message:")
+    print(combined_message)
 
-                memory_data = load_memory(chat_id)
+    # ---------------------------------
+    # INITIALIZE MEMORY FILE
+    # ---------------------------------
 
-                save_memory(
-                    chat_id,
-                    memory_data
-                )
+    try:
 
-                print(
-                    "[+] Memory file created for this chat."
-                )
+        memory_file = get_memory_file(chat_id)
 
-        except Exception as error:
+        if not memory_file.exists():
+
+            memory_data = load_memory(chat_id)
+
+            save_memory(
+                chat_id,
+                memory_data
+            )
 
             print(
-                f"[-] Memory initialization error: {error}"
+                "[+] Memory file created for this chat."
             )
 
-        # ---------------------------------
-        # GET SENDER INFORMATION
-        # ---------------------------------
+    except Exception as error:
 
-        try:
+        print(
+            f"[-] Memory initialization error: {error}"
+        )
 
-            sender = await event.get_sender()
+    # ---------------------------------
+    # GET SENDER INFORMATION
+    # ---------------------------------
 
-            display_name = (
-                getattr(sender, "first_name", None)
-                or getattr(sender, "title", None)
-                or "Unknown"
-            )
+    try:
 
-            username = getattr(
-                sender,
-                "username",
-                None
-            )
+        sender = await last_event.get_sender()
 
-        except Exception:
+        display_name = (
+            getattr(sender, "first_name", None)
+            or getattr(sender, "title", None)
+            or "Unknown"
+        )
 
-            display_name = "Unknown"
-            username = None
+        username = getattr(
+            sender,
+            "username",
+            None
+        )
 
-        # ---------------------------------
-        # RECORD USER
-        # ---------------------------------
+    except Exception:
+
+        display_name = "Unknown"
+        username = None
+
+    # ---------------------------------
+    # RECORD INCOMING MESSAGES
+    # ---------------------------------
+
+    for _ in valid_events:
 
         try:
 
@@ -192,29 +233,70 @@ async def process_message(client, event):
                 f"[-] User profile recording error: {error}"
             )
 
-        # ---------------------------------
-        # GET CHAT HISTORY
-        # ---------------------------------
+    # ---------------------------------
+    # GET CHAT HISTORY
+    # ---------------------------------
 
-        history = await get_chat_history(
-            client,
-            event
+    history = await get_chat_history(
+        client,
+        last_event,
+        excluded_message_ids=message_ids
+    )
+
+    print("\n[DEBUG] Last 5 history messages:")
+
+    for item in history[-5:]:
+        print(item)
+
+    print(
+        f"[+] Loaded {len(history)} previous messages."
+    )
+
+    # ---------------------------------
+    # LOAD RECIPIENT PROFILE
+    # ---------------------------------
+
+    recipient_profile = {}
+
+    try:
+
+        recipient_profile = await asyncio.to_thread(
+            load_user_profile,
+            chat_id
         )
-        print("\n[DEBUG] Last 5 history messages:")
 
-        for item in history[-5:]:
-            print(item)
+        if not isinstance(recipient_profile, dict):
+            recipient_profile = {}
+
+    except Exception as error:
+
         print(
-            f"[+] Loaded {len(history)} previous messages."
+            f"[-] Recipient profile loading error: {error}"
         )
 
-        # ---------------------------------
-        # LOAD RECIPIENT PROFILE
-        # ---------------------------------
+    # ---------------------------------
+    # UPDATE RECIPIENT PROFILE
+    # ---------------------------------
 
-        recipient_profile = {}
+    try:
 
-        try:
+        profile_due = await asyncio.to_thread(
+            profile_analysis_is_due,
+            recipient_profile
+        )
+
+        if profile_due:
+
+            print(
+                "[+] Recipient profile analysis is due."
+            )
+
+            await asyncio.to_thread(
+                analyze_user_profile,
+                chat_id,
+                history,
+                combined_message
+            )
 
             recipient_profile = await asyncio.to_thread(
                 load_user_profile,
@@ -224,53 +306,17 @@ async def process_message(client, event):
             if not isinstance(recipient_profile, dict):
                 recipient_profile = {}
 
-        except Exception as error:
+    except Exception as error:
 
-            print(
-                f"[-] Recipient profile loading error: {error}"
-            )
+        print(
+            f"[-] Profile analysis error: {error}"
+        )
 
-        # ---------------------------------
-        # UPDATE RECIPIENT PROFILE
-        # ---------------------------------
+    # ---------------------------------
+    # LEARN EXPLICIT MEMORY
+    # ---------------------------------
 
-        try:
-
-            profile_due = await asyncio.to_thread(
-                profile_analysis_is_due,
-                recipient_profile
-            )
-
-            if profile_due:
-
-                print(
-                    "[+] Recipient profile analysis is due."
-                )
-
-                await asyncio.to_thread(
-                    analyze_user_profile,
-                    chat_id,
-                    history,
-                    message
-                )
-
-                recipient_profile = await asyncio.to_thread(
-                    load_user_profile,
-                    chat_id
-                )
-
-                if not isinstance(recipient_profile, dict):
-                    recipient_profile = {}
-
-        except Exception as error:
-
-            print(
-                f"[-] Profile analysis error: {error}"
-            )
-
-        # ---------------------------------
-        # LEARN EXPLICIT MEMORY
-        # ---------------------------------
+    for message in messages_text:
 
         try:
 
@@ -289,18 +335,28 @@ async def process_message(client, event):
                 f"[-] Memory learning error: {error}"
             )
 
-        # ---------------------------------
-        # LEARN BEHAVIORAL PREFERENCES
-        # ---------------------------------
+    # ---------------------------------
+    # LEARN BEHAVIORAL PREFERENCES
+    # ---------------------------------
+
+    learning_history = list(history)
+
+    for event, message in zip(valid_events, messages_text):
 
         try:
 
             await asyncio.to_thread(
                 learn_from_message,
                 message,
-                history,
+                learning_history,
                 chat_id
             )
+
+            learning_history.append({
+                "sender": "partner",
+                "text": message,
+                "message_id": event.id
+            })
 
         except Exception as error:
 
@@ -308,151 +364,261 @@ async def process_message(client, event):
                 f"[-] Behavioral learning error: {error}"
             )
 
-        # ---------------------------------
-        # LOAD CHAT-SPECIFIC DATA
-        # ---------------------------------
+    # ---------------------------------
+    # LOAD CHAT-SPECIFIC DATA
+    # ---------------------------------
 
-        try:
+    try:
 
-            learned_preferences = await asyncio.to_thread(
-                load_learned_preferences,
-                chat_id
-            )
-
-        except Exception as error:
-
-            print(
-                f"[-] Preference loading error: {error}"
-            )
-
-            learned_preferences = []
-
-        try:
-
-            memory_context = await asyncio.to_thread(
-                format_memory_context,
-                chat_id
-            )
-
-        except Exception as error:
-
-            print(
-                f"[-] Memory context error: {error}"
-            )
-
-            memory_context = ""
-
-        # ---------------------------------
-        # GENERATE REPLY
-        # ---------------------------------
-
-        print("[+] Generating reply...")
-
-        reply = await asyncio.to_thread(
-            generate_reply,
-            message,
-            history,
-            learned_preferences,
-            recipient_profile,
-            memory_context
+        learned_preferences = await asyncio.to_thread(
+            load_learned_preferences,
+            chat_id
         )
 
-        if not reply:
+    except Exception as error:
 
-            print("[-] No reply generated!")
-            return
-
-        print("\n[+] Suggested reply:")
-        print(reply)
-
-        # ---------------------------------
-        # SAVE SUGGESTION
-        # ---------------------------------
-
-        requires_human = not AUTO_REPLY
-
-        result = add_suggestion(
-            incoming_message=message,
-            reply=reply,
-            message_id=event.id,
-            requires_human=requires_human,
-            chat_id=chat_id
+        print(
+            f"[-] Preference loading error: {error}"
         )
 
-        if not result:
+        learned_preferences = []
 
-            print("[-] Suggestion was not saved.")
-            print("[-] Message will not be sent.")
-            return
+    try:
 
-        print("[+] Suggestion added to queue.")
+        memory_context = await asyncio.to_thread(
+            format_memory_context,
+            chat_id
+        )
 
-        # ---------------------------------
-        # AUTO REPLY CHECK
-        # ---------------------------------
+    except Exception as error:
 
-        if not AUTO_REPLY:
+        print(
+            f"[-] Memory context error: {error}"
+        )
 
-            print("[+] Auto-send is disabled.")
-            print("[+] Nothing was sent to Telegram.")
+        memory_context = ""
 
-            return
+    # ---------------------------------
+    # GENERATE REPLY
+    # ---------------------------------
 
-        # ---------------------------------
-        # UPDATE STATUS
-        # ---------------------------------
+    print("[+] Generating reply...")
 
-        status_updated = update_status(
+    reply = await asyncio.to_thread(
+        generate_reply,
+        combined_message,
+        history,
+        learned_preferences,
+        recipient_profile,
+        memory_context
+    )
+
+    if not reply:
+
+        print("[-] No reply generated!")
+        return
+
+    print("\n[+] Suggested reply:")
+    print(reply)
+
+    # ---------------------------------
+    # SAVE SUGGESTION
+    # ---------------------------------
+
+    requires_human = not AUTO_REPLY
+
+    result = add_suggestion(
+        incoming_message=combined_message,
+        reply=reply,
+        message_id=last_event.id,
+        message_ids=message_ids,
+        requires_human=requires_human,
+        chat_id=chat_id
+    )
+
+    if not result:
+
+        print("[-] Suggestion was not saved.")
+        print("[-] Message batch will not be sent.")
+        return
+
+    print("[+] Suggestion added to queue.")
+
+    # ---------------------------------
+    # AUTO REPLY CHECK
+    # ---------------------------------
+
+    if not AUTO_REPLY:
+
+        print("[+] Auto-send is disabled.")
+        print("[+] Nothing was sent to Telegram.")
+
+        return
+
+    # ---------------------------------
+    # UPDATE STATUS
+    # ---------------------------------
+
+    status_updated = update_status(
+        result["id"],
+        "sending"
+    )
+
+    if not status_updated:
+
+        print("[-] Could not update sending status.")
+        return
+
+    # ---------------------------------
+    # SEND REPLY
+    # ---------------------------------
+
+    try:
+
+        print("[+] Sending reply to Telegram...")
+
+        input_chat = await last_event.get_input_chat()
+
+        sent_message = await client.send_message(
+            input_chat,
+            reply,
+            reply_to=last_event.id
+        )
+
+        update_status(
             result["id"],
-            "sending"
+            "sent"
         )
 
-        if not status_updated:
+        print("[+] Reply sent successfully!")
 
-            print("[-] Could not update sending status.")
-            return
+        print(
+            f"[+] Telegram message ID: {sent_message.id}"
+        )
 
-        # ---------------------------------
-        # SEND REPLY
-        # ---------------------------------
+    except Exception as error:
 
-        try:
+        update_status(
+            result["id"],
+            "send_failed"
+        )
 
-            print("[+] Sending reply to Telegram...")
+        print(
+            f"[-] Telegram send error: {error}"
+        )
 
-            input_chat = await event.get_input_chat()
+        print(
+            "[-] Reply was not confirmed as sent."
+        )
 
-            sent_message = await client.send_message(
-                input_chat,
-                reply,
-                reply_to=event.id
+
+# -----------------------------------------
+# CHAT WORKER
+# -----------------------------------------
+
+async def chat_worker(client, chat_id):
+
+    try:
+
+        while pending_messages.get(chat_id):
+
+            # زمان آخرین پیام این مخاطب
+            last_time = last_message_times.get(
+                chat_id,
+                asyncio.get_running_loop().time()
             )
 
-            update_status(
-                result["id"],
-                "sent"
+            elapsed = (
+                asyncio.get_running_loop().time()
+                - last_time
             )
 
-            print("[+] Reply sent successfully!")
+            remaining = MESSAGE_BATCH_DELAY - elapsed
 
-            print(
-                f"[+] Telegram message ID: {sent_message.id}"
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            # اگر پیام جدیدی رسیده، زمان انتظار را دوباره بررسی کن
+            elapsed = (
+                asyncio.get_running_loop().time()
+                - last_message_times.get(chat_id, 0)
             )
 
-        except Exception as error:
+            if elapsed < MESSAGE_BATCH_DELAY:
+                continue
 
-            update_status(
-                result["id"],
-                "send_failed"
+            events_batch = pending_messages.pop(
+                chat_id,
+                []
             )
 
-            print(
-                f"[-] Telegram send error: {error}"
+            if not events_batch:
+                break
+
+            try:
+
+                await process_message_batch(
+                    client,
+                    events_batch
+                )
+
+            except Exception as error:
+
+                print(
+                    f"[-] Batch processing error for chat {chat_id}: {error}"
+                )
+
+    finally:
+
+        chat_workers.pop(chat_id, None)
+
+        # اگر حین پایان worker پیام جدید رسیده باشد
+        if pending_messages.get(chat_id):
+
+            chat_workers[chat_id] = asyncio.create_task(
+                chat_worker(client, chat_id)
             )
 
-            print(
-                "[-] Reply was not confirmed as sent."
+        else:
+
+            last_message_times.pop(
+                chat_id,
+                None
             )
+
+
+# -----------------------------------------
+# QUEUE INCOMING MESSAGE
+# -----------------------------------------
+
+async def queue_message(client, event):
+
+    if not event.is_private:
+        return
+
+    chat_id = event.chat_id
+
+    pending_messages.setdefault(
+        chat_id,
+        []
+    ).append(event)
+
+    last_message_times[chat_id] = (
+        asyncio.get_running_loop().time()
+    )
+
+    print(
+        f"[+] Message queued for chat {chat_id}. "
+        f"Batch size: {len(pending_messages[chat_id])}"
+    )
+
+    worker = chat_workers.get(chat_id)
+
+    if worker is None or worker.done():
+
+        chat_workers[chat_id] = asyncio.create_task(
+            chat_worker(client, chat_id)
+        )
 
 
 # -----------------------------------------
@@ -486,6 +652,12 @@ async def main():
             print("[+] Replies will only be saved as suggestions.")
 
         print("[+] Monitoring all private chats...")
+
+        print(
+            f"[+] Message batching delay: {MESSAGE_BATCH_DELAY} seconds"
+        )
+
+        print("[+] Independent chat workers are active.")
         print("[+] Waiting for messages...")
 
         @client.on(
@@ -497,10 +669,7 @@ async def main():
 
             try:
 
-                if not event.is_private:
-                    return
-
-                await process_message(
+                await queue_message(
                     client,
                     event
                 )
@@ -508,7 +677,7 @@ async def main():
             except Exception as error:
 
                 print(
-                    f"[-] Message processing error: {error}"
+                    f"[-] Message queue error: {error}"
                 )
 
         await client.run_until_disconnected()
