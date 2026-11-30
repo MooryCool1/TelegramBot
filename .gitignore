@@ -220,3 +220,4 @@ __pycache__/
 test_groq.py
 test_manager.py
 test_reply.py
+data/
