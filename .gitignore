@@ -191,3 +191,32 @@ logs/
 data/chat_history.json
 data/personality_profile.json
 data/reply_queue.json
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+venv/
+venv1/
+.venv/
+
+# User data and personal memories
+data/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# IDE
+.idea/
+.vscode/
+
+# Logs
+*.log
+
+# Test files (optional)
+test_groq.py
+test_manager.py
+test_reply.py
