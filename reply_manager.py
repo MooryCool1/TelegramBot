@@ -814,7 +814,11 @@ def _collect_item_ids(item):
 
 
 def is_message_processed(chat_id, message_ids=None):
-    """Return True when the queue has an exact canonical identity match.
+    """Return True when any requested ID has an exact canonical match.
+
+    This is the legacy any-ID predicate and is retained for backward
+    compatibility. It does not prove that every requested ID is present;
+    use are_messages_processed() when the whole batch must be present.
 
     A legacy entry with a matching message ID but no chat ID is ambiguous.
     Raising QueueIdentityError is deliberate: silently ignoring it can
@@ -864,6 +868,59 @@ def is_message_processed(chat_id, message_ids=None):
         )
 
     return False
+
+
+def are_messages_processed(chat_id, message_ids=None):
+    """Return True only when every requested ID has an exact canonical match.
+
+    Empty input is False. If any ambiguous legacy identity intersects the
+    request, QueueIdentityError is raised instead of guessing, even if an
+    exact canonical entry also matches. This is the explicit all-ID predicate
+    for callers that must prove a whole batch is already durable.
+    """
+
+    if not _is_usable_chat_id(chat_id):
+        raise QueueSchemaError(
+            "A usable chat_id is required for deduplication.",
+            path=DATA_FILE
+        )
+
+    normalized = _normalize_message_ids(message_ids)
+
+    if not normalized:
+        return False
+
+    wanted = {
+        str(current_id)
+        for current_id in normalized
+    }
+
+    matched = set()
+    ambiguous_entries = []
+
+    with QUEUE_LOCK:
+
+        for index, item in enumerate(load_replies()):
+
+            match = _queue_identity_match(item, chat_id, wanted)
+
+            if match == "exact":
+                matched.update(_collect_item_ids(item).intersection(wanted))
+            elif match == "ambiguous":
+                ambiguous_entries.append(
+                    _queue_entry_display_id(item, index)
+                )
+
+    if ambiguous_entries:
+        raise QueueIdentityError(
+            "Reply queue contains an ambiguous legacy identity for "
+            "one or more message IDs; operator review is required.",
+            path=DATA_FILE,
+            message_ids=normalized,
+            legacy_entry_ids=ambiguous_entries
+        )
+
+    return matched.issuperset(wanted)
 
 
 # -----------------------------------------

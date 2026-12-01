@@ -19,6 +19,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Direct execution puts tests/ on sys.path[0]. Add the project root so the
+# documented "python -B tests/test_step5_2_reliability.py" command imports
+# the same modules as "python -m unittest tests.test_step5_2_reliability".
+if str(PROJECT_ROOT) not in sys.path:
+
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
 import inbound_manager
 import instance_lock
 import learning_engine
@@ -26,9 +37,6 @@ import main
 import memory
 import reply_manager
 import user_profiles
-
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class Event:
@@ -917,6 +925,45 @@ class CancellationTests(_ReliabilityCase):
             "completed"
         )
 
+    async def test_committed_effect_without_ledger_is_reconciled_on_retry(self):
+
+        text = "hello"
+        self._enqueue(1, 303, text)
+        record_id = inbound_manager.make_record_id(1, 303)
+
+        # Simulate the cancellation window: the durable profile write,
+        # including its event key, completed before the inbound ledger update.
+        user_profiles.record_incoming_message(
+            1,
+            "Test",
+            None,
+            event_key=record_id
+        )
+
+        self.assertEqual(
+            self._profile(1)["stats"]["incoming_messages"],
+            1
+        )
+        self.assertNotIn(
+            "profile_record",
+            inbound_manager.get_record(1, 303)["effects"]
+        )
+
+        await self._process(1, 303, text)
+
+        self.assertEqual(
+            self._profile(1)["stats"]["incoming_messages"],
+            1
+        )
+        self.assertIn(
+            "profile_record",
+            inbound_manager.get_record(1, 303)["effects"]
+        )
+        self.assertEqual(
+            inbound_manager.get_record(1, 303)["state"],
+            "completed"
+        )
+
 
 class LeaseSafetyTests(_ReliabilityCase):
 
@@ -1065,3 +1112,8 @@ class StartupLockTests(_ReliabilityCase):
         reacquired = instance_lock.SingleInstanceLock(main.INSTANCE_LOCK_PATH)
         reacquired.acquire()
         reacquired.release()
+
+
+if __name__ == "__main__":
+
+    unittest.main()

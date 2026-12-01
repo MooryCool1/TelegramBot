@@ -1,0 +1,39 @@
+# Exact Python 3.12 runtime lock for Mooryane.
+#
+# Source: the existing local virtual environment, inspected without upgrades.
+# Direct dependencies: Telethon==1.45.0, groq==1.7.0,
+# python-dotenv==1.2.4.
+#
+# This file contains only the required runtime dependency closure. It omits
+# unrelated packages present in the local environment (openai, jiter, httpx2,
+# httpcore2, truststore) and packaging tools (pip, setuptools).
+#
+# Local verification: Python 3.12.10, pip 25.0.1, `pip check` clean.
+# Target: Ubuntu 24.04, Python 3.12.3.
+#
+# Install only on the target host (NOT performed in this phase):
+#   /home/mooryane/TelegramBot/venv/bin/python -m pip install \
+#       --requirement /home/mooryane/TelegramBot/requirements.lock
+#
+# No extras are installed. Keep this file synchronized with requirements.txt
+# and re-run the offline test suite after any intentional dependency change.
+
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+distro==1.9.0
+groq==1.7.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+pyaes==1.6.1
+pyasn1==0.6.5
+pydantic==2.14.3
+pydantic-core==2.50.4
+python-dotenv==1.2.4
+rsa==4.9.1
+sniffio==1.3.1
+Telethon==1.45.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5

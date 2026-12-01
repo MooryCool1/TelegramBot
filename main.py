@@ -31,6 +31,7 @@ from reply_manager import (
     complete_claim,
     release_claim,
     is_message_processed,
+    are_messages_processed,
     load_replies,
     QueueIdentityError,
     delivery_report
@@ -104,6 +105,63 @@ def _abort_startup(label, error):
     raise StartupStorageError(
         f"{label} startup storage failure"
     ) from error
+
+
+def _report_queue_identity_status(status):
+    """Report aggregate queue identity counts without record content.
+
+    The status comes from reply_manager.load_replies(with_status=True), which
+    is the same validation path used by every queue operation. This function
+    never writes, repairs, or classifies individual records itself.
+    """
+
+    entries = int(status.get("entries", 0) or 0)
+    invalid_entries = int(status.get("invalid_entries", 0) or 0)
+    canonical = int(status.get("canonical_entries", 0) or 0)
+    ambiguous = int(status.get("ambiguous_entries", 0) or 0)
+    unusable = int(status.get("unusable_entries", 0) or 0)
+    identity_review = int(
+        status.get(
+            "identity_review_entries",
+            ambiguous + unusable
+        )
+        or 0
+    )
+    review_required = (
+        status.get("status") == "review_required"
+        or identity_review > 0
+    )
+
+    print(
+        f"[+] Reply queue loaded: "
+        f"{entries + invalid_entries} total entries "
+        f"({entries} valid, {invalid_entries} invalid)."
+    )
+
+    print(
+        f"[+] Queue identities: canonical={canonical}, "
+        f"ambiguous={ambiguous}, unusable={unusable}."
+    )
+
+    print(
+        f"[+] Queue records requiring manual identity review: "
+        f"{identity_review}."
+    )
+
+    if invalid_entries:
+
+        print(
+            f"[!] {invalid_entries} invalid queue record(s) were skipped "
+            f"and preserved for manual review."
+        )
+
+    if review_required:
+
+        print(
+            "[!] Legacy queue identities require manual review; automatic "
+            "processing remains blocked for affected records. No automatic "
+            "repair, migration, deletion, or rewrite was performed."
+        )
 
 
 class RecoveredEvent:
@@ -502,7 +560,14 @@ async def _mark_inbound_effects(
     effect_name,
     effects_by_record
 ):
-    """Persist completed effects after their side effect was committed."""
+    """Persist completed effects after their side effect was committed.
+
+    Residual cancellation window: the worker can commit a durable side effect
+    and then be cancelled or lose its lease before this ledger update runs.
+    Required profile/memory/behavior effects carry durable event keys, so the
+    retry path reconciles them without applying the effect twice. This is not
+    exactly-once for arbitrary future effects; keep new effects idempotent.
+    """
 
     record_ids = [
         record_id
@@ -975,7 +1040,7 @@ async def process_message_batch(
         _raise_if_lease_lost(lease_state)
 
         handled = await asyncio.to_thread(
-            is_message_processed,
+            are_messages_processed,
             chat_id,
             message_ids
         )
@@ -2002,8 +2067,11 @@ async def _run_bot():
 
             # Validate the queue before connecting. A corrupt file must not
             # be treated as an empty queue; this read never writes or resets
-            # production data.
-            load_replies()
+            # production data. Status-aware loading also surfaces legacy
+            # identity review without exposing record content.
+            _queue_entries, queue_status = load_replies(with_status=True)
+
+            _report_queue_identity_status(queue_status)
 
         except Exception as error:
 
