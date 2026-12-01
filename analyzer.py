@@ -3,7 +3,8 @@ import os
 import json
 
 from dotenv import load_dotenv
-from groq import Groq
+
+from groq_manager import create_chat_completion
 
 load_dotenv()
 
@@ -135,12 +136,18 @@ def create_prompt(chat_text, analysis_type):
 
 
 def run_analysis(client, chat_text, analysis_type):
+    """Run one analysis through the shared Groq request manager.
+
+    The client argument is kept for backward compatibility with existing
+    callers; every request now uses groq_manager so retries, concurrency,
+    and rate-limit handling are shared with the rest of the application.
+    """
 
     prompt = create_prompt(chat_text, analysis_type)
 
     print(f"\n[+] Running {analysis_type} analysis...")
 
-    response = client.chat.completions.create(
+    response = create_chat_completion(
         model=MODEL,
         messages=[
             {
@@ -152,6 +159,11 @@ def run_analysis(client, chat_text, analysis_type):
         temperature=0.2,
         max_completion_tokens=700
     )
+
+    if not response or not getattr(response, "choices", None):
+        raise ValueError(
+            f"{analysis_type} analysis returned no choices."
+        )
 
     choice = response.choices[0]
 
@@ -257,20 +269,18 @@ def analyze_personality():
     print("[+] Only your messages will be analyzed.")
     print(f"[+] Using model: {MODEL}")
 
-    client = Groq(api_key=API_KEY)
-
     try:
 
         # مرحله اول: تحلیل سبک نوشتار
         writing_profile = run_analysis(
-            client,
+            None,
             chat_text,
             "writing"
         )
 
         # مرحله دوم: تحلیل رفتار مکالمه
         conversation_profile = run_analysis(
-            client,
+            None,
             chat_text,
             "conversation"
         )
@@ -293,37 +303,14 @@ def analyze_personality():
         print("\n[+] Analysis completed successfully!")
         print(f"[+] Profile saved to {PROFILE_FILE}")
 
-        print("\n------------------------------")
-        print("[+] Writing style:")
-        print(profile.get("writing_style", "Not detected"))
-
-        print("\n[+] Tone:")
-        print(profile.get("tone", "Not detected"))
-
-        print("\n[+] Common expressions:")
-
-        expressions = profile.get("common_expressions", [])
-
-        if expressions:
-            for expression in expressions:
-                print("-", expression)
-        else:
-            print("No expressions detected.")
-
-        print("\n[+] Affection style:")
-        print(profile.get("affection_style", "Not detected"))
-
-        print("\n[+] Humor style:")
-        print(profile.get("humor_style", "Not detected"))
-
-        print("\n------------------------------")
+        # The saved profile can contain personal expressions; do not log it.
 
     except json.JSONDecodeError:
         print("\n[-] AI returned invalid JSON!")
 
     except Exception as error:
         print("\n[-] Analysis failed:")
-        print(error)
+        print(f"Error type: {type(error).__name__}")
 
 
 if __name__ == "__main__":
