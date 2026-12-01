@@ -22,6 +22,7 @@ PROFILE_VERSION = 2
 
 MAX_PROFILE_MESSAGES = 8
 MAX_PROFILE_MESSAGE_CHARS = 240
+MAX_TRACKED_PROFILE_EVENTS = 500
 
 PROFILE_ANALYSIS_COOLDOWN_SECONDS = 120
 MISSING_API_KEY_COOLDOWN_SECONDS = 300
@@ -32,6 +33,22 @@ MIN_PREFERRED_NAME_CONFIDENCE = 0.7
 MIN_RELATIONSHIP_CONFIDENCE = 0.85
 
 PROFILE_LOCK = threading.RLock()
+
+
+class ProfilePersistenceError(RuntimeError):
+    """A profile update was not durably committed."""
+
+
+def _effect_allowed(abort_check):
+    """Return True only while the worker may commit more persistent state."""
+
+    if not callable(abort_check):
+        return True
+
+    try:
+        return bool(abort_check())
+    except Exception:
+        return False
 
 # Per-chat transaction locks. Lock order is always:
 #   _profile_chat_lock(chat_id) -> PROFILE_LOCK
@@ -169,6 +186,7 @@ def _default_profile(
         },
         "preferred_name_history": [],
         "relationship_history": [],
+        "processed_events": [],
         "created_at": now,
         "updated_at": now
     }
@@ -221,6 +239,17 @@ def _normalize_profile(data, chat_id):
         stats["last_analyzed_count"]
     )
     normalized["stats"] = stats
+
+    processed_events = normalized.get("processed_events")
+
+    if not isinstance(processed_events, list):
+        processed_events = []
+
+    normalized["processed_events"] = [
+        value
+        for value in processed_events
+        if isinstance(value, str) and value.strip()
+    ][-MAX_TRACKED_PROFILE_EVENTS:]
 
     profile = normalized.get("profile")
 
@@ -724,16 +753,33 @@ def get_or_create_user_profile(
 def _record_incoming_message_locked(
     chat_id,
     display_name=None,
-    username=None
+    username=None,
+    event_key=None,
+    abort_check=None
 ):
 
     with PROFILE_LOCK:
+
+        if not _effect_allowed(abort_check):
+            return None
 
         data = get_or_create_user_profile(
             chat_id,
             display_name,
             username
         )
+
+        processed_events = data.get("processed_events")
+
+        if not isinstance(processed_events, list):
+            processed_events = []
+            data["processed_events"] = processed_events
+
+        if event_key and event_key in processed_events:
+            return data
+
+        if not _effect_allowed(abort_check):
+            return data
 
         stats = data.setdefault("stats", {})
 
@@ -745,9 +791,21 @@ def _record_incoming_message_locked(
             _safe_int(stats.get("incoming_messages", 0)) + 1
         )
 
+        if event_key:
+            processed_events.append(str(event_key))
+            data["processed_events"] = (
+                processed_events[-MAX_TRACKED_PROFILE_EVENTS:]
+            )
+
         data["updated_at"] = _now()
 
-        _save_profile(data)
+        if not _effect_allowed(abort_check):
+            return data
+
+        if not _save_profile(data):
+            raise ProfilePersistenceError(
+                "Incoming message counter could not be persisted."
+            )
 
         return data
 
@@ -755,7 +813,9 @@ def _record_incoming_message_locked(
 def record_incoming_message(
     chat_id,
     display_name=None,
-    username=None
+    username=None,
+    event_key=None,
+    abort_check=None
 ):
     """Serialize the full read/modify/write transaction per chat."""
 
@@ -763,7 +823,9 @@ def record_incoming_message(
         return _record_incoming_message_locked(
             chat_id,
             display_name,
-            username
+            username,
+            event_key=event_key,
+            abort_check=abort_check
         )
 
 
@@ -773,11 +835,15 @@ def record_incoming_message(
 
 def _set_analysis_cooldown(
     chat_id,
-    seconds=PROFILE_ANALYSIS_COOLDOWN_SECONDS
+    seconds=PROFILE_ANALYSIS_COOLDOWN_SECONDS,
+    abort_check=None
 ):
     """Pause profile-analysis attempts for this chat after a failure."""
 
     try:
+
+        if not _effect_allowed(abort_check):
+            return
 
         with PROFILE_LOCK:
 
@@ -904,9 +970,13 @@ def _partner_messages(
 def _analyze_user_profile_locked(
     chat_id,
     history=None,
-    incoming_message=None
+    incoming_message=None,
+    abort_check=None
 ):
     """Analyze non-sensitive communication patterns for this chat only."""
+
+    if not _effect_allowed(abort_check):
+        return False
 
     if not GROQ_API_KEY:
 
@@ -1007,6 +1077,10 @@ def _analyze_user_profile_locked(
             raise ValueError(
                 "Invalid profile analyzer JSON format."
             )
+
+        # A cancelled/expired worker must not merge analysis into newer state.
+        if not _effect_allowed(abort_check):
+            return False
 
         # Re-read right before merging so a concurrent message count update
         # is not silently lost.
@@ -1278,8 +1352,18 @@ def _analyze_user_profile_locked(
 
         current["updated_at"] = _now()
 
+        if not _effect_allowed(abort_check):
+            return False
+
         with PROFILE_LOCK:
-            _save_profile(current)
+
+            if not _effect_allowed(abort_check):
+                return False
+
+            if not _save_profile(current):
+                raise ProfilePersistenceError(
+                    "Profile analysis could not be persisted."
+                )
 
         print(
             f"[+] Personal profile analyzed for chat {chat_id}."
@@ -1301,7 +1385,8 @@ def _analyze_user_profile_locked(
 
         _set_analysis_cooldown(
             chat_id,
-            PROFILE_ANALYSIS_COOLDOWN_SECONDS
+            PROFILE_ANALYSIS_COOLDOWN_SECONDS,
+            abort_check=abort_check
         )
 
         return False
@@ -1310,7 +1395,8 @@ def _analyze_user_profile_locked(
 def analyze_user_profile(
     chat_id,
     history=None,
-    incoming_message=None
+    incoming_message=None,
+    abort_check=None
 ):
     """Serialize analysis with record updates for this chat only."""
 
@@ -1318,7 +1404,8 @@ def analyze_user_profile(
         return _analyze_user_profile_locked(
             chat_id,
             history,
-            incoming_message
+            incoming_message,
+            abort_check=abort_check
         )
 
 

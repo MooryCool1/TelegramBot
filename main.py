@@ -1,6 +1,7 @@
 import asyncio
 
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 from telethon import events
@@ -10,6 +11,11 @@ import inbound_manager
 from config import (
     AUTO_REPLY,
     validate_config
+)
+
+from instance_lock import (
+    SingleInstanceError,
+    SingleInstanceLock
 )
 
 from telegram_client import connect_telegram
@@ -56,6 +62,9 @@ from user_profiles import (
 # -----------------------------------------
 
 MAX_HISTORY = 10
+
+# One OS lock per bot data directory. Overridable in tests; never PID-only.
+INSTANCE_LOCK_PATH = Path(__file__).resolve().parent / "data" / ".bot.lock"
 
 # زمان انتظار بعد از آخرین پیام مخاطب
 MESSAGE_BATCH_DELAY = 1.2
@@ -435,11 +444,84 @@ async def get_chat_history(
 # PROCESS MESSAGE BATCH
 # -----------------------------------------
 
+REQUIRED_INBOUND_EFFECTS = (
+    "profile_record",
+    "explicit_memory",
+    "behavior_learning"
+)
+
+
 def _raise_if_lease_lost(lease_state):
     if lease_state and lease_state.get("lost"):
         raise inbound_manager.InboundLeaseError(
             "Processing lease was lost before completion."
         )
+
+
+def _processing_effect_allowed(lease_state):
+    """Side effects are allowed only while this worker still owns the batch."""
+
+    if not lease_state:
+        return True
+
+    return not (
+        lease_state.get("lost")
+        or lease_state.get("cancelled")
+    )
+
+
+def _raise_if_processing_aborted(lease_state):
+    if lease_state and lease_state.get("cancelled"):
+        raise asyncio.CancelledError()
+
+    _raise_if_lease_lost(lease_state)
+
+
+def _effect_completed(effects_by_record, record_id, effect_name):
+    if not record_id:
+        return False
+
+    return effect_name in (
+        (effects_by_record or {}).get(record_id) or {}
+    )
+
+
+def _all_effects_completed(effects_by_record, record_ids, effect_name):
+    if not record_ids:
+        return False
+
+    return all(
+        _effect_completed(effects_by_record, record_id, effect_name)
+        for record_id in record_ids
+    )
+
+
+async def _mark_inbound_effects(
+    record_ids,
+    inbound_token,
+    effect_name,
+    effects_by_record
+):
+    """Persist completed effects after their side effect was committed."""
+
+    record_ids = [
+        record_id
+        for record_id in (record_ids or [])
+        if record_id
+    ]
+
+    if not record_ids or not inbound_token:
+        return
+
+    await asyncio.to_thread(
+        inbound_manager.mark_effects_completed,
+        record_ids,
+        inbound_token,
+        [effect_name]
+    )
+
+    for record_id in record_ids:
+        effects_by_record.setdefault(record_id, {})[effect_name] = True
 
 
 async def _refresh_processing_leases(
@@ -600,9 +682,36 @@ async def _complete_already_queued_inbound(chat_id, events):
 
             if token and records:
 
+                record_ids = [
+                    record["record_id"]
+                    for record in records
+                ]
+
+                missing_effects = await asyncio.to_thread(
+                    inbound_manager.missing_required_effects,
+                    record_ids,
+                    REQUIRED_INBOUND_EFFECTS
+                )
+
+                if missing_effects:
+
+                    await asyncio.to_thread(
+                        inbound_manager.mark_failed,
+                        record_ids,
+                        token,
+                        "incomplete_effects"
+                    )
+
+                    print(
+                        f"[-] Queued inbound record has incomplete "
+                        f"required effects; completion refused."
+                    )
+
+                    continue
+
                 await asyncio.to_thread(
                     inbound_manager.mark_completed,
-                    [record["record_id"] for record in records],
+                    record_ids,
                     token
                 )
 
@@ -822,7 +931,11 @@ async def process_message_batch(
 
         return
 
-    lease_state = {"lost": False, "error": None}
+    lease_state = {
+        "lost": False,
+        "cancelled": False,
+        "error": None
+    }
     heartbeat_task = asyncio.create_task(
         _lease_heartbeat(
             claim_token,
@@ -844,6 +957,7 @@ async def process_message_batch(
                 claim_token,
                 inbound_record_ids=inbound_record_ids,
                 inbound_token=inbound_token,
+                inbound_records=inbound_records,
                 lease_state=lease_state
             )
 
@@ -932,6 +1046,10 @@ async def process_message_batch(
 
     except BaseException as error:
 
+        # Mark cancellation before cleanup. A to_thread call that outlives
+        # this coroutine observes the flag and refuses new persistence.
+        lease_state["cancelled"] = True
+
         # Cancellation (for example, shutdown) is not an Exception, but the
         # lease must still be released. Use synchronous helpers here so
         # cleanup is not itself cancelled by the pending cancellation.
@@ -982,6 +1100,63 @@ async def process_message_batch(
         return
 
     if handled:
+
+        # Refuse to mark an event complete while a required effect is absent.
+        # This is defensive: the processing path marks each effect only after
+        # its persistent write succeeded, and a failed write raises first.
+        if inbound_record_ids:
+
+            try:
+
+                missing_effects = await asyncio.to_thread(
+                    inbound_manager.missing_required_effects,
+                    inbound_record_ids,
+                    REQUIRED_INBOUND_EFFECTS
+                )
+
+            except Exception as error:
+
+                print(
+                    f"[-] Inbound effect verification error "
+                    f"({type(error).__name__}); completion deferred."
+                )
+
+                try:
+                    await asyncio.to_thread(
+                        release_claim,
+                        claim_token
+                    )
+                except Exception:
+                    pass
+
+                return
+
+            if missing_effects:
+
+                print(
+                    f"[-] Inbound batch has incomplete required effects; "
+                    f"completion deferred."
+                )
+
+                try:
+                    await asyncio.to_thread(
+                        inbound_manager.mark_failed,
+                        inbound_record_ids,
+                        inbound_token,
+                        "incomplete_effects"
+                    )
+                except Exception:
+                    pass
+
+                try:
+                    await asyncio.to_thread(
+                        release_claim,
+                        claim_token
+                    )
+                except Exception:
+                    pass
+
+                return
 
         # The reply queue now contains the durable record. Complete the
         # inbound journal before releasing the reply claim so a failure in
@@ -1035,10 +1210,18 @@ async def _process_validated_batch(
     claim_token=None,
     inbound_record_ids=None,
     inbound_token=None,
+    inbound_records=None,
     lease_state=None
 ):
 
     chat_id = valid_events[0].chat_id
+
+    effects_by_record = {
+        record["record_id"]: dict(record.get("effects") or {})
+        for record in (inbound_records or [])
+    }
+
+    abort_check = lambda: _processing_effect_allowed(lease_state)
 
     # -------------------------------------
     # PREPARE MESSAGE DATA
@@ -1077,6 +1260,8 @@ async def _process_validated_batch(
 
     try:
 
+        _raise_if_processing_aborted(lease_state)
+
         memory_file = get_memory_file(
             chat_id
         )
@@ -1087,6 +1272,8 @@ async def _process_validated_batch(
                 chat_id
             )
 
+            _raise_if_processing_aborted(lease_state)
+
             save_memory(
                 chat_id,
                 memory_data
@@ -1095,6 +1282,9 @@ async def _process_validated_batch(
             print(
                 "[+] Memory file created for this chat."
             )
+
+    except inbound_manager.InboundLeaseError:
+        raise
 
     except Exception as error:
 
@@ -1131,22 +1321,46 @@ async def _process_validated_batch(
     # RECORD INCOMING MESSAGES
     # -------------------------------------
 
-    for _ in valid_events:
+    for event in valid_events:
 
-        try:
+        record_id = inbound_manager.make_record_id(
+            chat_id,
+            event.id
+        )
 
-            await asyncio.to_thread(
-                record_incoming_message,
-                chat_id,
-                display_name,
-                username
+        if _effect_completed(
+            effects_by_record,
+            record_id,
+            "profile_record"
+        ):
+            continue
+
+        _raise_if_processing_aborted(lease_state)
+
+        recorded_profile = await asyncio.to_thread(
+            record_incoming_message,
+            chat_id,
+            display_name,
+            username,
+            event_key=record_id,
+            abort_check=abort_check
+        )
+
+        _raise_if_processing_aborted(lease_state)
+
+        if recorded_profile is None:
+            raise inbound_manager.InboundLeaseError(
+                "Profile recording was aborted before commit."
             )
 
-        except Exception as error:
+        await _mark_inbound_effects(
+            [record_id],
+            inbound_token,
+            "profile_record",
+            effects_by_record
+        )
 
-            print(
-                f"[-] User profile recording error ({type(error).__name__})."
-            )
+    _raise_if_processing_aborted(lease_state)
 
     # -------------------------------------
     # GET CHAT HISTORY
@@ -1191,33 +1405,58 @@ async def _process_validated_batch(
 
     try:
 
-        profile_due = await asyncio.to_thread(
-            profile_analysis_is_due,
-            recipient_profile
+        analysis_done = _all_effects_completed(
+            effects_by_record,
+            inbound_record_ids,
+            "profile_analysis"
         )
 
-        if profile_due:
+        if not analysis_done:
 
-            print(
-                "[+] Recipient profile analysis is due."
+            profile_due = await asyncio.to_thread(
+                profile_analysis_is_due,
+                recipient_profile
             )
 
-            await asyncio.to_thread(
-                analyze_user_profile,
-                chat_id,
-                history,
-                combined_message
-            )
+            if profile_due:
 
-            # پس از تحلیل، پروفایل را دوباره از فایل می‌خوانیم.
-            recipient_profile = await asyncio.to_thread(
-                load_user_profile,
-                chat_id
-            )
+                print(
+                    "[+] Recipient profile analysis is due."
+                )
 
-            if not isinstance(recipient_profile, dict):
+                _raise_if_processing_aborted(lease_state)
 
-                recipient_profile = {}
+                analyzed = await asyncio.to_thread(
+                    analyze_user_profile,
+                    chat_id,
+                    history,
+                    combined_message,
+                    abort_check=abort_check
+                )
+
+                _raise_if_processing_aborted(lease_state)
+
+                if analyzed:
+
+                    await _mark_inbound_effects(
+                        inbound_record_ids,
+                        inbound_token,
+                        "profile_analysis",
+                        effects_by_record
+                    )
+
+                # پس از تحلیل، پروفایل را دوباره از فایل می‌خوانیم.
+                recipient_profile = await asyncio.to_thread(
+                    load_user_profile,
+                    chat_id
+                )
+
+                if not isinstance(recipient_profile, dict):
+
+                    recipient_profile = {}
+
+    except inbound_manager.InboundLeaseError:
+        raise
 
     except Exception as error:
 
@@ -1229,15 +1468,30 @@ async def _process_validated_batch(
     # LEARN EXPLICIT MEMORY
     # -------------------------------------
 
-    for message in messages_text:
+    for event, message in zip(valid_events, messages_text):
 
-        try:
+        record_id = inbound_manager.make_record_id(
+            chat_id,
+            event.id
+        )
+
+        if not _effect_completed(
+            effects_by_record,
+            record_id,
+            "explicit_memory"
+        ):
+
+            _raise_if_processing_aborted(lease_state)
 
             memory_saved = await asyncio.to_thread(
                 learn_explicit_memory,
                 chat_id,
-                message
+                message,
+                event_key=record_id,
+                abort_check=abort_check
             )
+
+            _raise_if_processing_aborted(lease_state)
 
             if memory_saved:
 
@@ -1245,10 +1499,11 @@ async def _process_validated_batch(
                     "[+] Explicit memory updated."
                 )
 
-        except Exception as error:
-
-            print(
-                f"[-] Memory learning error ({type(error).__name__})."
+            await _mark_inbound_effects(
+                [record_id],
+                inbound_token,
+                "explicit_memory",
+                effects_by_record
             )
 
     # -------------------------------------
@@ -1262,26 +1517,42 @@ async def _process_validated_batch(
         messages_text
     ):
 
-        try:
+        record_id = inbound_manager.make_record_id(
+            chat_id,
+            event.id
+        )
+
+        if not _effect_completed(
+            effects_by_record,
+            record_id,
+            "behavior_learning"
+        ):
+
+            _raise_if_processing_aborted(lease_state)
 
             await asyncio.to_thread(
                 learn_from_message,
                 message,
                 learning_history,
-                chat_id
+                chat_id,
+                event_key=record_id,
+                abort_check=abort_check
             )
 
-            learning_history.append({
-                "sender": "partner",
-                "text": message,
-                "message_id": event.id
-            })
+            _raise_if_processing_aborted(lease_state)
 
-        except Exception as error:
-
-            print(
-                f"[-] Behavioral learning error ({type(error).__name__})."
+            await _mark_inbound_effects(
+                [record_id],
+                inbound_token,
+                "behavior_learning",
+                effects_by_record
             )
+
+        learning_history.append({
+            "sender": "partner",
+            "text": message,
+            "message_id": event.id
+        })
 
     # -------------------------------------
     # LOAD CHAT-SPECIFIC DATA
@@ -1334,7 +1605,7 @@ async def _process_validated_batch(
         inbound_record_ids,
         inbound_token
     )
-    _raise_if_lease_lost(lease_state)
+    _raise_if_processing_aborted(lease_state)
 
     print(
         "[+] Generating reply..."
@@ -1366,7 +1637,7 @@ async def _process_validated_batch(
         inbound_record_ids,
         inbound_token
     )
-    _raise_if_lease_lost(lease_state)
+    _raise_if_processing_aborted(lease_state)
 
     # -------------------------------------
     # SAVE SUGGESTION
@@ -1402,7 +1673,7 @@ async def _process_validated_batch(
     # If the lease was lost while the queue record was being written, do not
     # attempt a Telegram send from this stale worker. Recovery will treat the
     # durable pending queue record as delivery review, never as a resend.
-    _raise_if_lease_lost(lease_state)
+    _raise_if_processing_aborted(lease_state)
 
     # -------------------------------------
     # AUTO REPLY CHECK
@@ -1423,6 +1694,9 @@ async def _process_validated_batch(
     # -------------------------------------
     # UPDATE STATUS
     # -------------------------------------
+
+    # A cancelled or expired worker must not enter the Telegram send path.
+    _raise_if_processing_aborted(lease_state)
 
     status_updated = update_status(
         result["id"],
@@ -1714,7 +1988,7 @@ async def queue_message(
 # MAIN
 # -----------------------------------------
 
-async def main():
+async def _run_bot():
 
     try:
 
@@ -1880,6 +2154,19 @@ async def main():
         )
 
 
+async def main():
+    """Acquire process ownership before any runtime state is read or written."""
+
+    lock = SingleInstanceLock(INSTANCE_LOCK_PATH)
+    lock.acquire()
+
+    try:
+        return await _run_bot()
+
+    finally:
+        lock.release()
+
+
 # -----------------------------------------
 # ENTRY POINT
 # -----------------------------------------
@@ -1892,6 +2179,11 @@ if __name__ == "__main__":
 
     except StartupStorageError:
 
+        raise SystemExit(1)
+
+    except SingleInstanceError as error:
+
+        print(f"[-] {error}")
         raise SystemExit(1)
 
 

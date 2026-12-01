@@ -1,4 +1,5 @@
 
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,22 @@ MAX_ACTIVE_MEMORIES = 120
 # themselves are replaced atomically so a crash cannot leave a half-written
 # JSON document.
 MEMORY_LOCK = threading.RLock()
+
+
+class MemoryPersistenceError(RuntimeError):
+    """A memory update was not durably committed."""
+
+
+def _effect_allowed(abort_check):
+    """Return True only while the worker may commit more persistent state."""
+
+    if not callable(abort_check):
+        return True
+
+    try:
+        return bool(abort_check())
+    except Exception:
+        return False
 
 
 # -----------------------------------------
@@ -403,6 +420,13 @@ def _normalize_item(item, fallback_time=None):
         )
     })
 
+    source_event = item.get("source_event")
+
+    if isinstance(source_event, str) and source_event.strip():
+        master["source_event"] = source_event.strip()[:160]
+    else:
+        master.pop("source_event", None)
+
     status = item.get("status")
 
     if status in ("active", "superseded", "archived", "uncertain", "removed"):
@@ -681,9 +705,16 @@ def add_memory(
     evidence=None,
     subject=None,
     correction=False,
-    allow_sensitive=False
+    allow_sensitive=False,
+    source_event=None,
+    abort_check=None
 ):
-    """Add one scored memory item without deleting existing history."""
+    """Add one scored memory item without deleting existing history.
+
+    source_event is a stable inbound identity (optionally with a candidate
+    suffix). It makes a retried event's memory write a no-op once the same
+    event-derived record has been durably saved.
+    """
 
     if not isinstance(content, str):
         return False
@@ -719,9 +750,21 @@ def add_memory(
 
     with MEMORY_LOCK:
 
+        if not _effect_allowed(abort_check):
+            return False
+
         data = load_memory(chat_id)
 
         memories = data["memories"]
+
+        if source_event:
+
+            source_event = str(source_event)[:160]
+
+            for item in memories:
+
+                if item.get("source_event") == source_event:
+                    return True
 
         normalized_content = content.casefold()
 
@@ -770,7 +813,15 @@ def add_memory(
 
                 item["updated_at"] = _now_iso()
 
-                return save_memory(chat_id, data)
+                if not _effect_allowed(abort_check):
+                    return False
+
+                if not save_memory(chat_id, data):
+                    raise MemoryPersistenceError(
+                        "Memory update could not be persisted."
+                    )
+
+                return True
 
         now = _now_iso()
         new_id = uuid.uuid4().hex[:12]
@@ -868,13 +919,24 @@ def add_memory(
         if subject:
             new_memory["subject"] = str(subject)[:80]
 
+        if source_event:
+            new_memory["source_event"] = source_event
+
         memories.append(new_memory)
 
         _archive_excess(memories)
 
         data["memories"] = memories
 
-        return save_memory(chat_id, data)
+        if not _effect_allowed(abort_check):
+            return False
+
+        if not save_memory(chat_id, data):
+            raise MemoryPersistenceError(
+                "Memory could not be persisted."
+            )
+
+        return True
 
 
 # -----------------------------------------
@@ -1336,7 +1398,28 @@ def _fact_candidates(message):
     return candidates
 
 
-def learn_explicit_memory(chat_id, message):
+def _event_source(event_key, category, content):
+    """Build a stable per-candidate identity for a retried event."""
+
+    if not event_key:
+        return None
+
+    digest = hashlib.sha256(
+        f"{category}\0{str(content).casefold()}".encode("utf-8")
+    ).hexdigest()[:20]
+
+    return f"{str(event_key)[:120]}:{digest}"
+
+
+def learn_explicit_memory(
+    chat_id,
+    message,
+    event_key=None,
+    abort_check=None
+):
+
+    if not _effect_allowed(abort_check):
+        return False
 
     if not isinstance(message, str):
         return False
@@ -1375,7 +1458,13 @@ def learn_explicit_memory(chat_id, message):
             ),
             confidence=0.95,
             evidence=message,
-            correction=bool(CORRECTION_PATTERN.search(message))
+            correction=bool(CORRECTION_PATTERN.search(message)),
+            source_event=_event_source(
+                event_key,
+                "preferred_name",
+                preferred_name
+            ),
+            abort_check=abort_check
         )
 
     candidates = _fact_candidates(working_message)
@@ -1387,6 +1476,9 @@ def learn_explicit_memory(chat_id, message):
     seen = set()
 
     for candidate in candidates:
+
+        if not _effect_allowed(abort_check):
+            return False
 
         key = (
             candidate["category"],
@@ -1422,7 +1514,13 @@ def learn_explicit_memory(chat_id, message):
             correction=(
                 candidate.get("correction", False)
                 or is_correction
-            )
+            ),
+            source_event=_event_source(
+                event_key,
+                candidate["category"],
+                candidate["content"]
+            ),
+            abort_check=abort_check
         )
 
         saved = result or saved

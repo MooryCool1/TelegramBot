@@ -27,6 +27,24 @@ BEHAVIOR_THRESHOLD = 3
 PREF_LOCK = threading.RLock()
 BEHAVIOR_LOCK = threading.RLock()
 
+MAX_TRACKED_LEARNING_EVENTS = 500
+
+
+class LearningPersistenceError(RuntimeError):
+    """A preference or behavioral observation was not durably committed."""
+
+
+def _effect_allowed(abort_check):
+    """Return True only while the worker may commit more persistent state."""
+
+    if not callable(abort_check):
+        return True
+
+    try:
+        return bool(abort_check())
+    except Exception:
+        return False
+
 
 EXPLICIT_KINDS = {"explicit"}
 BEHAVIORAL_KINDS = {"behavioral", "uncertain"}
@@ -340,6 +358,13 @@ def _normalize_preference(item):
     if item.get("superseded_by") is not None:
         normalized["superseded_by"] = str(item.get("superseded_by"))
 
+    source_event = item.get("source_event")
+
+    if isinstance(source_event, str) and source_event.strip():
+        normalized["source_event"] = source_event.strip()[:160]
+    else:
+        normalized.pop("source_event", None)
+
     return normalized
 
 
@@ -598,6 +623,20 @@ def has_explicit_preference(chat_id, category=None):
 # ADD PREFERENCE
 # -----------------------------------------
 
+def _save_preferences_or_raise(preferences, chat_id, abort_check):
+    """Persist under PREF_LOCK without claiming an uncommitted success."""
+
+    if not _effect_allowed(abort_check):
+        return False
+
+    if not save_learned_preferences(preferences, chat_id):
+        raise LearningPersistenceError(
+            "Learned preferences could not be persisted."
+        )
+
+    return True
+
+
 def add_learned_preference(
     chat_id,
     category,
@@ -609,8 +648,13 @@ def add_learned_preference(
     temporary=False,
     expires_at=None,
     correction=False,
-    evidence_count=1
+    evidence_count=1,
+    source_event=None,
+    abort_check=None
 ):
+
+    if not _effect_allowed(abort_check):
+        return False
 
     if not isinstance(content, str):
         return False
@@ -667,7 +711,19 @@ def add_learned_preference(
 
     with PREF_LOCK:
 
+        if not _effect_allowed(abort_check):
+            return False
+
         preferences = load_learned_preferences(chat_id)
+
+        if source_event:
+
+            source_event = str(source_event)[:160]
+
+            for item in preferences:
+
+                if item.get("source_event") == source_event:
+                    return True
 
         normalized_content = content.casefold()
 
@@ -708,7 +764,11 @@ def add_learned_preference(
                 item["status"] = "active"
                 item["updated_at"] = _now_iso()
 
-                return save_learned_preferences(preferences, chat_id)
+                return _save_preferences_or_raise(
+                    preferences,
+                    chat_id,
+                    abort_check
+                )
 
             item["confidence"] = max(
                 _safe_float(item.get("confidence", 0)),
@@ -725,7 +785,11 @@ def add_learned_preference(
 
             item["updated_at"] = _now_iso()
 
-            return save_learned_preferences(preferences, chat_id)
+            return _save_preferences_or_raise(
+                preferences,
+                chat_id,
+                abort_check
+            )
 
         now = _now_iso()
         new_id = uuid.uuid4().hex[:12]
@@ -780,9 +844,16 @@ def add_learned_preference(
             "status": "active"
         }
 
+        if source_event:
+            new_preference["source_event"] = source_event
+
         preferences.append(new_preference)
 
-        return save_learned_preferences(preferences, chat_id)
+        return _save_preferences_or_raise(
+            preferences,
+            chat_id,
+            abort_check
+        )
 
 
 # -----------------------------------------
@@ -947,7 +1018,9 @@ def _default_behavior():
         "version": 2,
         "humor_positive": 0,
         "seen": [],
-        "observations": {}
+        "observations": {},
+        "processed_events": [],
+        "pending_event": None
     }
 
 
@@ -991,6 +1064,22 @@ def _load_behavior_observations(chat_id):
     if not isinstance(observations, dict):
         observations = {}
 
+    processed_events = data.get("processed_events", [])
+
+    if not isinstance(processed_events, list):
+        processed_events = []
+
+    processed_events = [
+        value
+        for value in processed_events
+        if isinstance(value, str) and value.strip()
+    ][-MAX_TRACKED_LEARNING_EVENTS:]
+
+    pending_event = data.get("pending_event")
+
+    if not isinstance(pending_event, str) or not pending_event.strip():
+        pending_event = None
+
     return {
         **data,
         "version": 2,
@@ -999,7 +1088,9 @@ def _load_behavior_observations(chat_id):
             _safe_int(data.get("humor_positive", 0))
         ),
         "seen": seen[-200:],
-        "observations": observations
+        "observations": observations,
+        "processed_events": processed_events,
+        "pending_event": pending_event
     }
 
 
@@ -1049,7 +1140,130 @@ def _save_behavior_observations(chat_id, data):
         return False
 
 
-def learn_from_behavior(incoming_message, history, chat_id):
+def _save_behavior_or_raise(chat_id, data, abort_check):
+    """Persist behavior observations only when still authorized."""
+
+    if not _effect_allowed(abort_check):
+        return False
+
+    if not _save_behavior_observations(chat_id, data):
+        raise LearningPersistenceError(
+            "Behavioral observations could not be persisted."
+        )
+
+    return True
+
+
+def _mark_behavior_event_processed(observations, event_key):
+    """Mark an already-counted event complete without duplicating history."""
+
+    if not event_key:
+        return
+
+    processed = observations.setdefault("processed_events", [])
+
+    if event_key not in processed:
+        processed.append(event_key)
+
+    observations["processed_events"] = (
+        processed[-MAX_TRACKED_LEARNING_EVENTS:]
+    )
+    observations["pending_event"] = None
+
+
+def _finalize_behavior_event(
+    chat_id,
+    observations,
+    event_key,
+    abort_check
+):
+    """Resolve a counted observation and clear its durable pending marker.
+
+    Returns True/False using the existing learned-preference convention, or
+    None when the worker was cancelled before the decision was committed.
+    """
+
+    if not _effect_allowed(abort_check):
+        return None
+
+    if has_explicit_preference(chat_id, "humor"):
+
+        print(
+            "[-] Explicit humor preference takes priority over behavior."
+        )
+
+        observations["humor_positive"] = 0
+        _mark_behavior_event_processed(observations, event_key)
+
+        if not _save_behavior_or_raise(
+            chat_id,
+            observations,
+            abort_check
+        ):
+            return None
+
+        return False
+
+    if observations["humor_positive"] >= BEHAVIOR_THRESHOLD:
+
+        count = observations["humor_positive"]
+
+        confidence = min(0.85, 0.55 + count * 0.1)
+
+        added = add_learned_preference(
+            chat_id,
+            "humor",
+            "مخاطب به شوخی و جوک واکنش مثبت نشان می‌دهد.",
+            source="behavior_observation",
+            confidence=confidence,
+            evidence=f"{count} positive humor reactions",
+            evidence_count=count,
+            source_event=event_key,
+            abort_check=abort_check
+        )
+
+        if not _effect_allowed(abort_check):
+            return None
+
+        observations["humor_positive"] = 0
+        _mark_behavior_event_processed(observations, event_key)
+
+        if not _save_behavior_or_raise(
+            chat_id,
+            observations,
+            abort_check
+        ):
+            return None
+
+        if added:
+            print("[+] Learned new behavioral preference.")
+
+        return True
+
+    if event_key:
+
+        _mark_behavior_event_processed(observations, event_key)
+
+        if not _save_behavior_or_raise(
+            chat_id,
+            observations,
+            abort_check
+        ):
+            return None
+
+    return True
+
+
+def learn_from_behavior(
+    incoming_message,
+    history,
+    chat_id,
+    event_key=None,
+    abort_check=None
+):
+
+    if not _effect_allowed(abort_check):
+        return False
 
     if not history:
         return False
@@ -1065,6 +1279,9 @@ def learn_from_behavior(incoming_message, history, chat_id):
         return False
 
     with BEHAVIOR_LOCK:
+
+        if not _effect_allowed(abort_check):
+            return False
 
         my_message_index = None
 
@@ -1093,58 +1310,85 @@ def learn_from_behavior(incoming_message, history, chat_id):
 
         observations = _load_behavior_observations(chat_id)
 
+        event_key = str(event_key)[:160] if event_key else None
+
+        # A previous observation may have been persisted just before a crash
+        # or cancellation. Resolve that event before checking or counting the
+        # current one so a later event can never overwrite or strand it.
+        pending_event = observations.get("pending_event")
+
+        if pending_event:
+
+            if pending_event in observations["processed_events"]:
+
+                observations["pending_event"] = None
+
+                if not _save_behavior_or_raise(
+                    chat_id,
+                    observations,
+                    abort_check
+                ):
+                    return False
+
+            else:
+
+                outcome = _finalize_behavior_event(
+                    chat_id,
+                    observations,
+                    pending_event,
+                    abort_check
+                )
+
+                if outcome is None:
+                    return False
+
+                if event_key == pending_event:
+                    return outcome
+
+        if event_key and event_key in observations["processed_events"]:
+            return False
+
         seen_id = history[my_message_index].get("message_id")
 
         if seen_id in observations["seen"]:
             return False
 
+        if not _effect_allowed(abort_check):
+            return False
+
         observations["seen"].append(seen_id)
         observations["humor_positive"] += 1
+
+        if event_key:
+            observations["pending_event"] = event_key
 
         humor = observations["observations"].setdefault("humor", {})
         humor["positive"] = observations["humor_positive"]
         humor["updated_at"] = _now_iso()
 
-        _save_behavior_observations(chat_id, observations)
+        if not _save_behavior_or_raise(
+            chat_id,
+            observations,
+            abort_check
+        ):
+            return False
 
         print(
             f"[+] Behavioral observation: positive humor "
             f"({observations['humor_positive']}/{BEHAVIOR_THRESHOLD})"
         )
 
-        if has_explicit_preference(chat_id, "humor"):
+        outcome = _finalize_behavior_event(
+            chat_id,
+            observations,
+            event_key,
+            abort_check
+        )
 
-            print(
-                "[-] Explicit humor preference takes priority over behavior."
-            )
-
-            observations["humor_positive"] = 0
-            _save_behavior_observations(chat_id, observations)
+        if outcome is None:
             return False
 
-        if observations["humor_positive"] >= BEHAVIOR_THRESHOLD:
-
-            count = observations["humor_positive"]
-
-            confidence = min(0.85, 0.55 + count * 0.1)
-
-            added = add_learned_preference(
-                chat_id,
-                "humor",
-                "مخاطب به شوخی و جوک واکنش مثبت نشان می‌دهد.",
-                source="behavior_observation",
-                confidence=confidence,
-                evidence=f"{count} positive humor reactions",
-                evidence_count=count
-            )
-
-            observations["humor_positive"] = 0
-            _save_behavior_observations(chat_id, observations)
-
-            if added:
-                print("[+] Learned new behavioral preference.")
-
-        return True
+        return outcome
 
 
 # -----------------------------------------
@@ -1217,8 +1461,13 @@ UNCERTAIN_PATTERN = re.compile(
 def learn_from_message(
     incoming_message,
     history=None,
-    chat_id=None
+    chat_id=None,
+    event_key=None,
+    abort_check=None
 ):
+
+    if not _effect_allowed(abort_check):
+        return False
 
     if chat_id is None:
 
@@ -1445,7 +1694,9 @@ def learn_from_message(
             kind=kind,
             temporary=temporary,
             expires_at=temporary_expires_at,
-            correction=correction
+            correction=correction,
+            source_event=event_key,
+            abort_check=abort_check
         )
 
         if result:
@@ -1464,5 +1715,7 @@ def learn_from_message(
     return learn_from_behavior(
         message,
         history,
-        chat_id
+        chat_id,
+        event_key=event_key,
+        abort_check=abort_check
     )

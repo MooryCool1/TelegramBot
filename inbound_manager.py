@@ -246,6 +246,35 @@ def _is_valid_record(record):
     if sender is not None and not isinstance(sender, dict):
         return False
 
+    # Per-event side-effect ledger. Older journals do not have this field and
+    # remain readable, but a malformed ledger is never reset or ignored.
+    effects = record.get("effects")
+
+    if effects is not None:
+
+        if not isinstance(effects, dict):
+            return False
+
+        for name, details in effects.items():
+
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or len(name) > 100
+            ):
+                return False
+
+            if not isinstance(details, dict):
+                return False
+
+            completed_at = details.get("completed_at")
+
+            if (
+                not isinstance(completed_at, str)
+                or not _parse_iso(completed_at)
+            ):
+                return False
+
     return True
 
 
@@ -741,6 +770,7 @@ def enqueue_inbound(
 
         record = {
             "schema_version": 1,
+            "effects": {},
             "record_id": record_id,
             "sequence": sequence,
             "chat_id": chat_id,
@@ -1177,6 +1207,158 @@ def mark_failed(record_ids, lease_token, error_type="processing_error"):
             _save_records_locked(records)
 
         return len(targets)
+
+
+def mark_effects_completed(record_ids, lease_token, effect_names):
+    """Atomically record successfully committed side effects.
+
+    Ownership is checked for every requested record before any mutation. An
+    effect is written only after its persistent side effect has completed;
+    callers must never use this to reserve work that has not been applied.
+    """
+
+    wanted = {
+        str(current_id)
+        for current_id in (record_ids or [])
+        if current_id is not None
+    }
+
+    if not wanted:
+        return 0
+
+    _require_lease_token(lease_token)
+
+    if isinstance(effect_names, str):
+        effect_names = [effect_names]
+
+    names = []
+    seen = set()
+
+    for name in (effect_names or []):
+
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > 100
+        ):
+            raise InboundSchemaError(
+                "An effect name must be a non-empty string."
+            )
+
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+
+    if not names:
+        return 0
+
+    with INBOUND_LOCK:
+
+        records = _load_records_locked()
+        targets = _lease_targets(records, wanted, lease_token)
+
+        if len(targets) != len(wanted):
+
+            raise InboundLeaseError(
+                "Not every record is processing under this lease."
+            )
+
+        now = _iso_now()
+        changed = False
+
+        for record in targets:
+
+            record_changed = False
+            effects = record.get("effects")
+
+            if effects is None:
+                effects = {}
+                record["effects"] = effects
+
+            for name in names:
+
+                if name in effects:
+                    continue
+
+                effects[name] = {"completed_at": now}
+                record_changed = True
+
+            if record_changed:
+                record["updated_at"] = now
+                changed = True
+
+        if changed:
+            _save_records_locked(records)
+
+        return len(targets)
+
+
+def missing_required_effects(record_ids, effect_names):
+    """Return required effects not yet committed for each journaled record.
+
+    Legacy records that predate the ledger are skipped rather than rewritten
+    or treated as if their historical effects had definitely completed.
+    """
+
+    wanted = {
+        str(current_id)
+        for current_id in (record_ids or [])
+        if current_id is not None
+    }
+
+    if not wanted:
+        return {}
+
+    if isinstance(effect_names, str):
+        effect_names = [effect_names]
+
+    required = [
+        name for name in (effect_names or [])
+        if isinstance(name, str) and name
+    ]
+
+    with INBOUND_LOCK:
+
+        records = _load_records_locked()
+        missing = {}
+
+        for record in records:
+
+            record_id = str(record.get("record_id"))
+
+            if record_id not in wanted or "effects" not in record:
+                continue
+
+            effects = record.get("effects") or {}
+            absent = [name for name in required if name not in effects]
+
+            if absent:
+                missing[record_id] = absent
+
+        return missing
+
+
+def record_effects(record_ids):
+    """Return a snapshot of committed effects keyed by record id."""
+
+    wanted = {
+        str(current_id)
+        for current_id in (record_ids or [])
+        if current_id is not None
+    }
+
+    if not wanted:
+        return {}
+
+    with INBOUND_LOCK:
+
+        records = _load_records_locked()
+
+        return {
+            str(record.get("record_id")): dict(record.get("effects") or {})
+            for record in records
+            if str(record.get("record_id")) in wanted
+        }
 
 
 def mark_identity_review(

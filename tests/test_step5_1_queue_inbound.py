@@ -65,6 +65,11 @@ class _StorageCase(unittest.TestCase):
             patch.object(reply_manager, "CLAIM_LOCK", reply_manager.threading.RLock()),
             patch.object(reply_manager, "QUEUE_LOCK", reply_manager.threading.RLock()),
             patch.object(inbound_manager, "INBOUND_LOCK", inbound_manager.threading.RLock()),
+            patch.object(
+                main,
+                "INSTANCE_LOCK_PATH",
+                self.root / ".bot.lock"
+            ),
         ]
 
         for current in self.patches:
@@ -391,6 +396,11 @@ class InboundWorkTests(unittest.IsolatedAsyncioTestCase):
             patch.object(reply_manager, "CLAIM_LOCK", reply_manager.threading.RLock()),
             patch.object(inbound_manager, "INBOUND_LOCK", inbound_manager.threading.RLock()),
             patch.object(main, "MESSAGE_BATCH_DELAY", 0.01),
+            patch.object(
+                main,
+                "INSTANCE_LOCK_PATH",
+                self.root / ".bot.lock"
+            ),
         ]
 
         for current in self.patches:
@@ -592,6 +602,11 @@ class InboundWorkTests(unittest.IsolatedAsyncioTestCase):
                 "reply",
                 chat_id=1,
                 message_ids=[103]
+            )
+            inbound_manager.mark_effects_completed(
+                kwargs["inbound_record_ids"],
+                kwargs["inbound_token"],
+                list(main.REQUIRED_INBOUND_EFFECTS)
             )
 
         with patch.object(
@@ -879,6 +894,11 @@ class InboundWorkTests(unittest.IsolatedAsyncioTestCase):
                 chat_id=2,
                 message_ids=[109]
             )
+            inbound_manager.mark_effects_completed(
+                kwargs["inbound_record_ids"],
+                kwargs["inbound_token"],
+                list(main.REQUIRED_INBOUND_EFFECTS)
+            )
 
         with patch.object(
             main,
@@ -1141,7 +1161,10 @@ class InboundWorkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[1], ["1:132"])
         self.assertTrue(args[2])
         self.assertTrue(args[3] > 0)
-        self.assertEqual(args[4], {"lost": False, "error": None})
+        self.assertEqual(
+            args[4],
+            {"lost": False, "cancelled": False, "error": None}
+        )
 
     async def test_heartbeat_renews_live_inbound_lease(self):
 
